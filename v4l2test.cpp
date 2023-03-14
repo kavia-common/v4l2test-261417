@@ -36,9 +36,14 @@
 
 #include <linux/videodev2.h>
 
+#ifdef USE_AMLOGIC_MESON
+#include "meson_drm.h"
+#include <xf86drm.h>
+#endif
+
 #include <drm/drm_fourcc.h>
 
-#define V4L2TEST_VERSION "0.15"
+#define V4L2TEST_VERSION "0.16"
 
 #define EGL_EGLEXT_PROTOTYPES
 #include <EGL/egl.h>
@@ -54,6 +59,7 @@
 #define DEFAULT_FRAME_WIDTH (1920)
 #define DEFAULT_FRAME_HEIGHT (800)
 #define DEFAULT_FRAME_RATE (24)
+#define DEFAULT_DRM_NAME "/dev/dri/renderD128"
 
 #define NUM_INPUT_BUFFERS (2)
 #define MIN_INPUT_BUFFERS (1)
@@ -144,11 +150,24 @@ typedef struct _PlaneInfo
 } PlaneInfo;
 
 #define MAX_PLANES (3)
+typedef struct _GemBuffer
+{
+   uint32_t width;
+   uint32_t height;
+   int planeCount;
+   unsigned int handle[MAX_PLANES];
+   unsigned int stride[MAX_PLANES];
+   unsigned int offset[MAX_PLANES];
+   uint32_t size[MAX_PLANES];
+   int fd[MAX_PLANES];
+} GemBuffer;
+
 typedef struct _BufferInfo
 {
    struct v4l2_buffer buf;
    struct v4l2_plane planes[MAX_PLANES];
    PlaneInfo planeInfo[MAX_PLANES];
+   GemBuffer gemBuf;
    int planeCount;
    int fd;
    void *start;
@@ -163,6 +182,7 @@ typedef struct _V4l2Ctx
    struct v4l2_capability caps;
    uint32_t deviceCaps;
    bool isMultiPlane;
+   uint32_t outputMemMode;
    int numInputFormats;
    struct v4l2_fmtdesc *inputFormats;
    int numOutputFormats;
@@ -177,6 +197,7 @@ typedef struct _V4l2Ctx
    BufferInfo *outBuffers;
    uint32_t inputFormat;
    bool outputStarted;
+   int drmFd;
 } V4l2Ctx;
 
 typedef struct _Async
@@ -266,6 +287,7 @@ typedef struct _AppCtx
    int videoHeight;
    int videoRate;
 
+   bool useDmabuf;
    int numFramesToDecode;
 
    DecCtx decode[NUM_DECODE];
@@ -1555,78 +1577,241 @@ static void tearDownInputBuffers( V4l2Ctx *v4l2 )
    }
 }
 
-static bool setupOutputBuffers( V4l2Ctx *v4l2 )
+#ifdef USE_AMLOGIC_MESON
+static bool createGemBuffer( V4l2Ctx *v4l2, GemBuffer *gemBuf )
 {
    bool result= false;
-   int rc, neededBuffers;
-   struct v4l2_control ctl;
-   struct v4l2_requestbuffers reqbuf;
+   int rc, i;
+   struct drm_meson_gem_create gc;
+
+   for( i= 0; i < gemBuf->planeCount; ++i )
+   {
+      gemBuf->fd[i]= -1;
+      memset( &gc, 0, sizeof(gc) );
+      if ( v4l2->fmtOut.fmt.pix_mp.pixelformat == V4L2_PIX_FMT_NV12 )
+      {
+         gc.flags= MESON_USE_VIDEO_AFBC;
+         gc.size= gemBuf->width*gemBuf->height*2;
+         gemBuf->stride[i]= gemBuf->width*2;
+      }
+      else
+      {
+         gc.flags= MESON_USE_VIDEO_PLANE;
+         if ( i == 0 )
+         {
+            gc.size= gemBuf->width*gemBuf->height;
+         }
+         else
+         {
+            gc.size= gemBuf->width*gemBuf->height/2;
+         }
+         gemBuf->stride[i]= gemBuf->width;
+      }
+      gemBuf->size[i]= gc.size;
+
+      rc= ioctl( v4l2->drmFd, DRM_IOCTL_MESON_GEM_CREATE, &gc );
+      if ( rc < 0 )
+      {
+         iprintf(0,"Error: failed to create gem buffer: plane %d DRM_IOCTL_MESON_GEM_CREATE rc %d", i, rc);
+         goto exit;
+      }
+
+      gemBuf->handle[i]= gc.handle;
+      gemBuf->offset[i]= 0;
+
+      rc= drmPrimeHandleToFD( v4l2->drmFd, gemBuf->handle[i], DRM_CLOEXEC | DRM_RDWR, &gemBuf->fd[i] );
+      if ( rc < 0 )
+      {
+         iprintf(0,"Error: failed to get fd for gem buf plane %d: handle %d drmPrimeHandleToFD rc %d",
+                   i, gemBuf->handle[i], rc );
+         goto exit;
+      }
+
+      iprintf(1,"create gem buf plane %d size (%dx%d) %u bytes stride %d offset %d handle %d fd %d",
+                i, gemBuf->width, gemBuf->height, gemBuf->size[i],
+                 gemBuf->stride[i], gemBuf->offset[i], gemBuf->handle[i], gemBuf->fd[i] );
+   }
+
+   result= true;
+
+exit:
+
+   return result;
+}
+
+static void destroyGemBuffer( V4l2Ctx *v4l2, GemBuffer *gemBuf )
+{
+   int rc, i;
+   struct drm_gem_close gclose;
+
+   for( i= 0; i < gemBuf->planeCount; ++i )
+   {
+      if ( gemBuf->fd[i] >= 0 )
+      {
+         close( gemBuf->fd[i] );
+         gemBuf->fd[i]= -1;
+      }
+      if ( gemBuf->handle[i] > 0 )
+      {
+         memset( &gclose, 0, sizeof(gclose) );
+         gclose.handle= gemBuf->handle[i];
+         rc= ioctl( v4l2->drmFd, DRM_IOCTL_GEM_CLOSE, &gclose );
+         if ( rc < 0 )
+         {
+            iprintf(0,"Error: failed to release gem buffer handle %d: DRM_IOCTL_MODE_DESTROY_DUMB rc %d errno %d",
+                      gemBuf->handle[i], rc, errno );
+         }
+         gemBuf->handle[i]= 0;
+      }
+   }
+}
+
+static bool setupOutputBuffersDmabuf( V4l2Ctx *v4l2 )
+{
+   bool result= false;
+
+   int len= strlen( (char*)v4l2->caps.driver );
+   if ( (len == 14) && !strncmp( (char*)v4l2->caps.driver, "aml-vcodec-dec", len) )
+   {
+      int i, j, fd, rc;
+      struct v4l2_buffer *bufOut;
+      int32_t bufferType;
+      int numPlanes, width, height;
+      const char *drmName;
+
+      drmName= getenv("V4L2_DRM_NAME");
+      if ( !drmName )
+      {
+         drmName= DEFAULT_DRM_NAME;
+      }
+
+      v4l2->drmFd= open( drmName, O_RDWR|O_CLOEXEC );
+      if ( v4l2->drmFd < 0 )
+      {
+         iprintf(0,"Error: failed to open drm render node: %d", errno);
+         goto exit;
+      }
+
+      if ( v4l2->isMultiPlane )
+      {
+         bufferType= V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
+         numPlanes= v4l2->fmtOut.fmt.pix_mp.num_planes;
+         width= v4l2->fmtOut.fmt.pix_mp.width;
+         height= v4l2->fmtOut.fmt.pix_mp.height;
+      }
+      else
+      {
+         bufferType= V4L2_BUF_TYPE_VIDEO_CAPTURE;
+         numPlanes= 1;
+         width= v4l2->fmtOut.fmt.pix.width;
+         height= v4l2->fmtOut.fmt.pix.height;
+      }
+
+      for( i= 0; i < v4l2->numBuffersOut; ++i )
+      {
+         for( j= 0; j < MAX_PLANES; ++j )
+         {
+            v4l2->outBuffers[i].gemBuf.fd[j]= -1;
+         }
+      }
+
+      for( i= 0; i < v4l2->numBuffersOut; ++i )
+      {
+         v4l2->outBuffers[i].gemBuf.planeCount= numPlanes;
+         v4l2->outBuffers[i].gemBuf.width= width;
+         v4l2->outBuffers[i].gemBuf.height= height;
+         if ( !createGemBuffer( v4l2, &v4l2->outBuffers[i].gemBuf ) )
+         {
+            iprintf(0, "Error: failed to allocate gem buffer");
+            goto exit;
+         }
+
+         bufOut= &v4l2->outBuffers[i].buf;
+         bufOut->type= bufferType;
+         bufOut->index= i;
+         bufOut->memory= v4l2->outputMemMode;
+         if ( v4l2->isMultiPlane )
+         {
+            memset( v4l2->outBuffers[i].planes, 0, sizeof(struct v4l2_plane)*MAX_PLANES);
+            bufOut->m.planes= v4l2->outBuffers[i].planes;
+            bufOut->length= numPlanes;
+         }
+
+         rc= IOCTL( v4l2->v4l2Fd, VIDIOC_QUERYBUF, bufOut );
+         if ( rc < 0 )
+         {
+            iprintf(0,"Error: setupDmabufOutputBuffer: failed to query input buffer %d: rc %d errno %d", i, rc, errno);
+            goto exit;
+         }
+
+         if ( v4l2->isMultiPlane )
+         {
+            v4l2->outBuffers[i].planeCount= numPlanes;
+         }
+
+         for( j= 0; j < v4l2->outBuffers[i].gemBuf.planeCount; ++j )
+         {
+            fd= v4l2->outBuffers[i].gemBuf.fd[j];
+            bufOut->m.planes[j].m.fd= fd;
+            v4l2->outBuffers[i].planeInfo[j].fd= fd;
+         }
+
+         /* Use fd of first plane to identify buffer */
+         v4l2->outBuffers[i].fd= v4l2->outBuffers[i].planeInfo[0].fd;
+      }
+
+      result= true;
+   }
+   else
+   {
+      iprintf(0,"Error: not aml-vcodec-dec: driver (%s) - no output dmabuf support", v4l2->caps.driver );
+   }
+
+exit:
+
+   return result;
+}
+
+static void tearDownOutputBuffersDmabuf( V4l2Ctx *v4l2 )
+{
+   int len= strlen( (char*)v4l2->caps.driver );
+
+   if ( (len == 14) && !strncmp( (char*)v4l2->caps.driver, "aml-vcodec-dec", len) )
+   {
+      int i;
+      for( i= 0; i < v4l2->numBuffersOut; ++i )
+      {
+         destroyGemBuffer( v4l2, &v4l2->outBuffers[i].gemBuf );
+      }
+      if ( v4l2->drmFd >= 0 )
+      {
+         close( v4l2->drmFd );
+         v4l2->drmFd= -1;
+      }
+   }
+   else
+   {
+      iprintf(0,"Error: not aml-vcodec-dec: driver (%s) - no output dmabuf support", v4l2->caps.driver );
+   }
+}
+#endif
+
+static bool setupOutputBuffersMMap( V4l2Ctx *v4l2 )
+{
+   bool result= false;
+   int rc;
+   int32_t bufferType;
    struct v4l2_buffer *bufOut;
    struct v4l2_exportbuffer expbuf;
-   void *bufStart;
-   int32_t bufferType;
 
    bufferType= (v4l2->isMultiPlane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE);
 
-   neededBuffers= NUM_OUTPUT_BUFFERS;
-   
-   memset( &ctl, 0, sizeof(ctl));
-   ctl.id= V4L2_CID_MIN_BUFFERS_FOR_CAPTURE;
-   rc= IOCTL( v4l2->v4l2Fd, VIDIOC_G_CTRL, &ctl );
-   if ( rc == 0 )
-   {
-      v4l2->minBuffersOut= ctl.value;
-      if ( (v4l2->minBuffersOut != 0) && (v4l2->minBuffersOut > NUM_OUTPUT_BUFFERS) )
-      {
-         neededBuffers= v4l2->minBuffersOut;
-      }
-   }
-
-   if ( v4l2->minBuffersOut == 0 )
-   {
-      v4l2->minBuffersOut= MIN_OUTPUT_BUFFERS;
-   }
-
-   memset( &reqbuf, 0, sizeof(reqbuf) );
-   reqbuf.count= neededBuffers;
-   reqbuf.type= bufferType;
-   reqbuf.memory= V4L2_MEMORY_MMAP;
-   rc= IOCTL( v4l2->v4l2Fd, VIDIOC_REQBUFS, &reqbuf );
-   if ( rc < 0 )
-   {
-      iprintf(0,"Error: setupOutputBuffers: decoder %d failed to request %d mmap buffers for output: rc %d errno %d\n", v4l2->decCtx->decodeIndex, neededBuffers, rc, errno);
-      goto exit;
-   }
-   v4l2->numBuffersOut= reqbuf.count;
-
-   if ( reqbuf.count < v4l2->minBuffersOut )
-   {
-      iprintf(0,"Error: setupOutputBuffers: decoder %d insufficient buffers: (%d versus %d)\n", v4l2->decCtx->decodeIndex, reqbuf.count, neededBuffers );
-      goto exit;
-   }
-
-   v4l2->outBuffers= (BufferInfo*)calloc( reqbuf.count, sizeof(BufferInfo) );
-   if ( !v4l2->outBuffers )
-   {
-      iprintf(0,"Error: setupOutputBuffers: decoder %d no memory for BufferInfo\n", v4l2->decCtx->decodeIndex );
-      goto exit;
-   }
-
-   for( int i= 0; i < reqbuf.count; ++i )
-   {
-      v4l2->outBuffers[i].fd= -1;
-      for( int j= 0; j < 3; ++j )
-      {
-         v4l2->outBuffers[i].planeInfo[j].fd= -1;
-      }
-   }
-
-   for( int i= 0; i < reqbuf.count; ++i )
+   for( int i= 0; i < v4l2->numBuffersOut; ++i )
    {
       bufOut= &v4l2->outBuffers[i].buf;
       bufOut->type= bufferType;
       bufOut->index= i;
-      bufOut->memory= V4L2_MEMORY_MMAP;
+      bufOut->memory= v4l2->outputMemMode;
       if ( v4l2->isMultiPlane )
       {
          memset( v4l2->outBuffers[i].planes, 0, sizeof(struct v4l2_plane)*MAX_PLANES);
@@ -1693,12 +1878,132 @@ static bool setupOutputBuffers( V4l2Ctx *v4l2 )
 
 exit:
 
+   return result;
+}
+
+static bool setupOutputBuffers( V4l2Ctx *v4l2 )
+{
+   bool result= false;
+   int rc, neededBuffers;
+   struct v4l2_control ctl;
+   struct v4l2_requestbuffers reqbuf;
+   int32_t bufferType;
+
+   bufferType= (v4l2->isMultiPlane ? V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE : V4L2_BUF_TYPE_VIDEO_CAPTURE);
+
+   neededBuffers= NUM_OUTPUT_BUFFERS;
+
+   memset( &ctl, 0, sizeof(ctl));
+   ctl.id= V4L2_CID_MIN_BUFFERS_FOR_CAPTURE;
+   rc= IOCTL( v4l2->v4l2Fd, VIDIOC_G_CTRL, &ctl );
+   if ( rc == 0 )
+   {
+      v4l2->minBuffersOut= ctl.value;
+      if ( (v4l2->minBuffersOut != 0) && (v4l2->minBuffersOut > NUM_OUTPUT_BUFFERS) )
+      {
+         neededBuffers= v4l2->minBuffersOut;
+      }
+   }
+
+   if ( v4l2->minBuffersOut == 0 )
+   {
+      v4l2->minBuffersOut= MIN_OUTPUT_BUFFERS;
+   }
+
+   memset( &reqbuf, 0, sizeof(reqbuf) );
+   reqbuf.count= neededBuffers;
+   reqbuf.type= bufferType;
+   reqbuf.memory= v4l2->outputMemMode;
+   rc= IOCTL( v4l2->v4l2Fd, VIDIOC_REQBUFS, &reqbuf );
+   if ( rc < 0 )
+   {
+      iprintf(0,"Error: setupOutputBuffers: decoder %d failed to request %d mmap buffers for output: rc %d errno %d\n", v4l2->decCtx->decodeIndex, neededBuffers, rc, errno);
+      goto exit;
+   }
+   v4l2->numBuffersOut= reqbuf.count;
+
+   if ( reqbuf.count < v4l2->minBuffersOut )
+   {
+      iprintf(0,"Error: setupOutputBuffers: decoder %d insufficient buffers: (%d versus %d)\n", v4l2->decCtx->decodeIndex, reqbuf.count, neededBuffers );
+      goto exit;
+   }
+
+   v4l2->outBuffers= (BufferInfo*)calloc( reqbuf.count, sizeof(BufferInfo) );
+   if ( !v4l2->outBuffers )
+   {
+      iprintf(0,"Error: setupOutputBuffers: decoder %d no memory for BufferInfo\n", v4l2->decCtx->decodeIndex );
+      goto exit;
+   }
+
+   for( int i= 0; i < reqbuf.count; ++i )
+   {
+      v4l2->outBuffers[i].fd= -1;
+      for( int j= 0; j < 3; ++j )
+      {
+         v4l2->outBuffers[i].planeInfo[j].fd= -1;
+      }
+   }
+
+   if ( v4l2->outputMemMode == V4L2_MEMORY_MMAP )
+   {
+      setupOutputBuffersMMap( v4l2 );
+   }
+   #ifdef USE_AMLOGIC_MESON
+   else if ( v4l2->outputMemMode == V4L2_MEMORY_DMABUF )
+   {
+      setupOutputBuffersDmabuf( v4l2 );
+   }
+   #endif
+   else
+   {
+      iprintf(0,"Error: unsupported memory mode for output: %d", v4l2->outputMemMode );
+   }
+
+   result= true;
+
+exit:
+
    if ( !result )
    {
       tearDownOutputBuffers( v4l2 );
    }
 
    return result;
+}
+
+static void tearDownOutputBuffersMMap( V4l2Ctx *v4l2 )
+{
+   int i, j;
+
+   for( i= 0; i < v4l2->numBuffersOut; ++i )
+   {
+      if ( v4l2->outBuffers[i].planeCount )
+      {
+         for( j= 0; j < v4l2->outBuffers[i].planeCount; ++j )
+         {
+            if ( v4l2->outBuffers[i].planeInfo[j].fd >= 0 )
+            {
+               close( v4l2->outBuffers[i].planeInfo[j].fd );
+               v4l2->outBuffers[i].planeInfo[j].fd= -1;
+            }
+            if ( v4l2->outBuffers[i].planeInfo[j].start )
+            {
+               munmap( v4l2->outBuffers[i].planeInfo[j].start, v4l2->outBuffers[i].planeInfo[j].capacity );
+            }
+         }
+         v4l2->outBuffers[i].fd= -1;
+         v4l2->outBuffers[i].planeCount= 0;
+      }
+      if ( v4l2->outBuffers[i].start )
+      {
+         munmap( v4l2->outBuffers[i].start, v4l2->outBuffers[i].capacity );
+      }
+      if ( v4l2->outBuffers[i].fd >= 0 )
+      {
+         close( v4l2->outBuffers[i].fd );
+         v4l2->outBuffers[i].fd= -1;
+      }
+   }
 }
 
 static void tearDownOutputBuffers( V4l2Ctx *v4l2 )
@@ -1717,27 +2022,16 @@ static void tearDownOutputBuffers( V4l2Ctx *v4l2 )
          iprintf(0,"Error: tearDownOutputBuffers: decoder %d streamoff failed for output: rc %d errno %d\n", v4l2->decCtx->decodeIndex, rc, errno );
       }
 
-      for( int i= 0; i < v4l2->numBuffersOut; ++i )
+      if ( v4l2->outputMemMode == V4L2_MEMORY_MMAP )
       {
-         if ( v4l2->outBuffers[i].planeCount )
-         {
-            for( int j= 0; j < v4l2->outBuffers[i].planeCount; ++j )
-            {
-               if ( v4l2->outBuffers[i].planeInfo[j].fd >= 0 )
-               {
-                  close( v4l2->outBuffers[i].planeInfo[j].fd );
-                  v4l2->outBuffers[i].planeInfo[j].fd= -1;
-               }
-            }
-            v4l2->outBuffers[i].fd= -1;
-            v4l2->outBuffers[i].planeCount= 0;
-         }
-         if ( v4l2->outBuffers[i].fd >= 0 )
-         {
-            close( v4l2->outBuffers[i].fd );
-            v4l2->outBuffers[i].fd= -1;
-         }
+         tearDownOutputBuffersMMap( v4l2 );
       }
+      #ifdef USE_AMLOGIC_MESON
+      else if ( v4l2->outputMemMode == V4L2_MEMORY_DMABUF )
+      {
+         tearDownOutputBuffersDmabuf( v4l2 );
+      }
+      #endif
 
       free( v4l2->outBuffers );
       v4l2->outBuffers= 0;
@@ -1748,7 +2042,7 @@ static void tearDownOutputBuffers( V4l2Ctx *v4l2 )
       memset( &reqbuf, 0, sizeof(reqbuf) );
       reqbuf.count= 0;
       reqbuf.type= bufferType;
-      reqbuf.memory= V4L2_MEMORY_MMAP;
+      reqbuf.memory= v4l2->outputMemMode;
       rc= IOCTL( v4l2->v4l2Fd, VIDIOC_REQBUFS, &reqbuf );
       if ( rc < 0 )
       {
@@ -1780,6 +2074,9 @@ static bool initV4l2( V4l2Ctx *v4l2 )
    bool result= false;
    int rc;
    struct v4l2_exportbuffer eb;
+
+   v4l2->drmFd= -1;
+   v4l2->outputMemMode= v4l2->decCtx->appCtx->useDmabuf ? V4L2_MEMORY_DMABUF : V4L2_MEMORY_MMAP;
 
    v4l2->v4l2Fd= open( gDeviceName, O_RDWR );
    iprintf(2,"v4l2Fd %d\n", v4l2->v4l2Fd);
@@ -1927,7 +2224,7 @@ static int getOutputBuffer( V4l2Ctx *v4l2 )
 
    memset( &buf, 0, sizeof(buf));
    buf.type= v4l2->fmtOut.type;
-   buf.memory= V4L2_MEMORY_MMAP;
+   buf.memory= v4l2->outputMemMode;
    if ( v4l2->isMultiPlane )
    {
       memset( planes, 0, sizeof(planes));
@@ -3062,6 +3359,7 @@ static void showUsage( void )
    printf("--devname <devname>\n");
    printf("--window-size <width>x<height> (eg --window-size 640x480)\n");
    printf("--numframes <n>\n" );
+   printf("--dmabuf : use dmabuf for capture buffers\n");
    printf("--verbose\n");
    printf("-? : show usage\n");
    printf("\n");
@@ -3158,6 +3456,10 @@ int main( int argc, const char **argv )
                   numFramesToDecode= num;
                }
             }
+         }
+         else if ( (len == 8) && !strncmp( argv[argidx], "--dmabuf", len) )
+         {
+            appCtx->useDmabuf= true;
          }
          else if ( (len == 9) && !strncmp( argv[argidx], "--verbose", len) )
          {
